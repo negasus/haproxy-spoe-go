@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"sync"
 	"syscall"
 
@@ -20,10 +21,17 @@ const (
 
 // Handle listen connection and process frames
 func Handle(conn net.Conn, handler func(*request.Request), logger logger.Logger) {
+	HandleWithHealth(conn, handler, logger, nil)
+}
+
+// HandleWithHealth is like Handle, but when health is not nil, a connection that
+// starts with an HTTP request is served by health instead of being treated as SPOP.
+func HandleWithHealth(conn net.Conn, handler func(*request.Request), logger logger.Logger, health http.Handler) {
 	w := &worker{
 		conn:    conn,
 		handler: handler,
 		logger:  logger,
+		health:  health,
 	}
 
 	if err := w.run(); err != nil {
@@ -38,6 +46,7 @@ type worker struct {
 	handler  func(*request.Request)
 
 	logger logger.Logger
+	health http.Handler
 
 	wg sync.WaitGroup
 }
@@ -59,6 +68,19 @@ func (w *worker) run() error {
 	var f *frame.Frame
 
 	buf := bufio.NewReader(w.conn)
+
+	if w.health != nil {
+		isHTTP, err := sniffHTTP(w.conn, buf)
+		if err != nil {
+			if isConnectionClose(err) {
+				return nil
+			}
+			return fmt.Errorf("error sniff protocol: %v", err)
+		}
+		if isHTTP {
+			return serveHealth(w.conn, buf, w.health)
+		}
+	}
 
 	for {
 		f = frame.AcquireFrame()
