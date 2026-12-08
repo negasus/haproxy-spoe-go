@@ -114,6 +114,19 @@ func handler(req *request.Request) {
 }
 ```
 
+## HTTP health check on the SPOA port
+
+Set `HealthHandler` to answer HTTP probes (load balancer, Kubernetes) on the same port as the agent, without a second listener:
+
+```go
+a := agent.New(handler, logger.NewDefaultLog())
+a.HealthHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
+})
+```
+
+Connections starting with an HTTP method are served by the handler (one request per connection), all others are processed as SPOP. When `HealthHandler` is nil, nothing changes.
+
 ## API
 
 ### Messages

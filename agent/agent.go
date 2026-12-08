@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"net"
+	"net/http"
 	"sync"
 
 	"github.com/negasus/haproxy-spoe-go/logger"
@@ -22,6 +23,13 @@ func New(handler func(*request.Request), logger logger.Logger) *Agent {
 type Agent struct {
 	handler func(*request.Request)
 	logger  logger.Logger
+
+	// HealthHandler, when not nil, serves HTTP requests received on the SPOA port,
+	// such as load balancer or Kubernetes health checks. It must be set before Serve.
+	//
+	// Protocol detection relies on the first bytes of the connection: SPOP frames
+	// start with a binary length, never with an HTTP method.
+	HealthHandler http.Handler
 }
 
 // Serve accepts connections on the listener and handles each in a new goroutine.
@@ -75,6 +83,6 @@ func (agent *Agent) ServeContext(ctx context.Context, listener net.Listener) err
 			return err
 		}
 
-		go worker.Handle(conn, agent.handler, agent.logger)
+		go worker.HandleWithHealth(conn, agent.handler, agent.logger, agent.HealthHandler)
 	}
 }
