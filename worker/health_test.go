@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,6 +39,55 @@ func TestHealth_HTTPRequest(t *testing.T) {
 		t.Fatalf("unexpected response: %d %q", resp.StatusCode, body)
 	}
 	<-done
+}
+
+func probe(t *testing.T, h http.Handler, raw string) *http.Response {
+	t.Helper()
+	c, s := net.Pipe()
+	go HandleWithHealth(s, func(*request.Request) {}, logger.NewNop(), h)
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	go func() { _, _ = c.Write([]byte(raw)) }()
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return resp
+}
+
+func TestHealth_HeaderTooLarge(t *testing.T) {
+	called := false
+	h := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true })
+	raw := "GET /health HTTP/1.1\r\nHost: x\r\nX-Big: " + strings.Repeat("a", 2*maxHeaderBytes) + "\r\n\r\n"
+	resp := probe(t, h, raw)
+	if resp.StatusCode != http.StatusRequestHeaderFieldsTooLarge {
+		t.Fatalf("status = %d, want 431", resp.StatusCode)
+	}
+	if called {
+		t.Fatal("handler must not run for oversized headers")
+	}
+}
+
+func TestHealth_FirstStatusWins(t *testing.T) {
+	// Write commits an implicit 200; a later WriteHeader(503) is ignored.
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("body"))
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	resp := probe(t, h, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	// An explicit first WriteHeader wins over a later one.
+	h = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.WriteHeader(http.StatusOK)
+	})
+	resp = probe(t, h, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", resp.StatusCode)
+	}
 }
 
 func TestHealth_SPOPStillWorks(t *testing.T) {

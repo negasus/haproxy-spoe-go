@@ -3,6 +3,7 @@ package worker
 import (
 	"bufio"
 	"bytes"
+	"io"
 	"net"
 	"net/http"
 	"time"
@@ -13,6 +14,8 @@ const (
 	sniffTimeout = 5 * time.Second
 	// httpTimeout bounds reading the HTTP request and writing the response.
 	httpTimeout = 5 * time.Second
+	// maxHeaderBytes bounds the request line and headers read from a probe.
+	maxHeaderBytes = 16 << 10
 )
 
 var httpMethodPrefixes = [][]byte{
@@ -41,8 +44,14 @@ func sniffHTTP(conn net.Conn, buf *bufio.Reader) (bool, error) {
 func serveHealth(conn net.Conn, buf *bufio.Reader, h http.Handler) error {
 	_ = conn.SetDeadline(time.Now().Add(httpTimeout))
 
-	req, err := http.ReadRequest(buf)
+	// Cap the bytes ReadRequest may consume so a probe cannot make us buffer
+	// an arbitrarily large request line / header block.
+	limited := &io.LimitedReader{R: buf, N: maxHeaderBytes}
+	req, err := http.ReadRequest(bufio.NewReader(limited))
 	if err != nil {
+		if limited.N <= 0 {
+			return writeStatus(conn, http.StatusRequestHeaderFieldsTooLarge)
+		}
 		return nil // malformed probe, nothing worth logging
 	}
 	defer req.Body.Close()
@@ -65,15 +74,44 @@ func serveHealth(conn net.Conn, buf *bufio.Reader, h http.Handler) error {
 	return resp.Write(conn)
 }
 
-type responseWriter struct {
-	header http.Header
-	status int
-	body   bytes.Buffer
+func writeStatus(conn net.Conn, status int) error {
+	resp := &http.Response{
+		StatusCode: status,
+		ProtoMajor: 1,
+		ProtoMinor: 1,
+		Header:     http.Header{},
+		Body:       http.NoBody,
+		Close:      true,
+	}
+	return resp.Write(conn)
 }
 
-func (r *responseWriter) Header() http.Header         { return r.header }
-func (r *responseWriter) WriteHeader(status int)      { r.status = status }
-func (r *responseWriter) Write(p []byte) (int, error) { return r.body.Write(p) }
+// responseWriter buffers a response with net/http semantics: the first
+// WriteHeader call, or the first Write (implicit 200), commits the status;
+// later WriteHeader calls are ignored.
+type responseWriter struct {
+	header      http.Header
+	status      int
+	wroteHeader bool
+	body        bytes.Buffer
+}
+
+func (r *responseWriter) Header() http.Header { return r.header }
+
+func (r *responseWriter) WriteHeader(status int) {
+	if r.wroteHeader {
+		return
+	}
+	r.wroteHeader = true
+	r.status = status
+}
+
+func (r *responseWriter) Write(p []byte) (int, error) {
+	if !r.wroteHeader {
+		r.WriteHeader(http.StatusOK)
+	}
+	return r.body.Write(p)
+}
 
 type nopCloser struct{ *bytes.Reader }
 
