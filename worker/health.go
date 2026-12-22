@@ -3,9 +3,12 @@ package worker
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -40,79 +43,75 @@ func sniffHTTP(conn net.Conn, buf *bufio.Reader) (bool, error) {
 	return false, nil
 }
 
-// serveHealth serves a single HTTP request and closes the connection.
+// serveHealth serves the connection with a net/http.Server limited to a single
+// connection and a single request, so response semantics (HEAD, informational
+// responses, header snapshot, request body, 431) are those of net/http.
 func serveHealth(conn net.Conn, buf *bufio.Reader, h http.Handler) error {
-	_ = conn.SetDeadline(time.Now().Add(httpTimeout))
+	l := newSingleConnListener(&bufferedConn{Conn: conn, r: buf})
 
-	// Cap the bytes ReadRequest may consume so a probe cannot make us buffer
-	// an arbitrarily large request line / header block.
-	limited := &io.LimitedReader{R: buf, N: maxHeaderBytes}
-	req, err := http.ReadRequest(bufio.NewReader(limited))
-	if err != nil {
-		if limited.N <= 0 {
-			return writeStatus(conn, http.StatusRequestHeaderFieldsTooLarge)
-		}
-		return nil // malformed probe, nothing worth logging
+	srv := &http.Server{
+		Handler:           h,
+		MaxHeaderBytes:    maxHeaderBytes,
+		ReadHeaderTimeout: httpTimeout,
+		ReadTimeout:       httpTimeout,
+		WriteTimeout:      httpTimeout,
+		ErrorLog:          log.New(io.Discard, "", 0), // malformed probes are not worth logging
 	}
-	defer req.Body.Close()
+	srv.SetKeepAlivesEnabled(false) // one request per connection
 
-	rw := &responseWriter{header: http.Header{}, status: http.StatusOK}
-	h.ServeHTTP(rw, req)
-
-	resp := &http.Response{
-		StatusCode:    rw.status,
-		ProtoMajor:    1,
-		ProtoMinor:    1,
-		Header:        rw.header,
-		Body:          http.NoBody,
-		ContentLength: int64(rw.body.Len()),
-		Close:         true,
+	if err := srv.Serve(l); err != nil && !errors.Is(err, net.ErrClosed) {
+		return err
 	}
-	if req.Method != http.MethodHead {
-		resp.Body = nopCloser{bytes.NewReader(rw.body.Bytes())}
-	}
-	return resp.Write(conn)
+	return nil
 }
 
-func writeStatus(conn net.Conn, status int) error {
-	resp := &http.Response{
-		StatusCode: status,
-		ProtoMajor: 1,
-		ProtoMinor: 1,
-		Header:     http.Header{},
-		Body:       http.NoBody,
-		Close:      true,
+// bufferedConn reads through r so the bytes peeked by sniffHTTP are not lost.
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
+// singleConnListener hands out one connection, then blocks in Accept until that
+// connection is closed, which makes http.Server.Serve return.
+type singleConnListener struct {
+	conns chan net.Conn
+	done  chan struct{}
+	once  sync.Once
+}
+
+func newSingleConnListener(c net.Conn) *singleConnListener {
+	l := &singleConnListener{conns: make(chan net.Conn, 1), done: make(chan struct{})}
+	l.conns <- &notifyConn{Conn: c, closed: l.shutdown}
+	return l
+}
+
+func (l *singleConnListener) shutdown() { l.once.Do(func() { close(l.done) }) }
+
+func (l *singleConnListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
 	}
-	return resp.Write(conn)
 }
 
-// responseWriter buffers a response with net/http semantics: the first
-// WriteHeader call, or the first Write (implicit 200), commits the status;
-// later WriteHeader calls are ignored.
-type responseWriter struct {
-	header      http.Header
-	status      int
-	wroteHeader bool
-	body        bytes.Buffer
+func (l *singleConnListener) Close() error   { l.shutdown(); return nil }
+func (l *singleConnListener) Addr() net.Addr { return healthAddr{} }
+
+// notifyConn signals the listener when the server is done with the connection.
+// It deliberately does not close the underlying connection: the worker owns it
+// and closes it once, so no spurious "close connection" error is logged.
+type notifyConn struct {
+	net.Conn
+	closed func()
 }
 
-func (r *responseWriter) Header() http.Header { return r.header }
+func (c *notifyConn) Close() error { c.closed(); return nil }
 
-func (r *responseWriter) WriteHeader(status int) {
-	if r.wroteHeader {
-		return
-	}
-	r.wroteHeader = true
-	r.status = status
-}
+type healthAddr struct{}
 
-func (r *responseWriter) Write(p []byte) (int, error) {
-	if !r.wroteHeader {
-		r.WriteHeader(http.StatusOK)
-	}
-	return r.body.Write(p)
-}
-
-type nopCloser struct{ *bytes.Reader }
-
-func (nopCloser) Close() error { return nil }
+func (healthAddr) Network() string { return "health" }
+func (healthAddr) String() string  { return "health" }
