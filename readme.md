@@ -114,6 +114,19 @@ func handler(req *request.Request) {
 }
 ```
 
+## HTTP health check on the SPOA port
+
+Set `HealthHandler` to answer HTTP probes (load balancer, Kubernetes) on the same port as the agent, without a second listener:
+
+```go
+a := agent.New(handler, logger.NewDefaultLog())
+a.HealthHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
+})
+```
+
+Connections starting with an HTTP method are served by the handler (one request per connection), all others are processed as SPOP. When `HealthHandler` is nil, nothing changes.
+
 ## API
 
 ### Messages
@@ -124,7 +137,7 @@ Getting request data is possible through `Request.Messages`
 
 Returns count of messages in request
 
-```
+```go
 count := request.Messages.Len()
 ```
 
@@ -132,7 +145,7 @@ count := request.Messages.Len()
 
 Returns message by name and error if not exists
 
-```
+```go
 mes, err := request.Messages.GetByName("get-ip-reputation")
 ```
 
@@ -140,7 +153,7 @@ mes, err := request.Messages.GetByName("get-ip-reputation")
 
 Returns message by index and error if not exists
 
-```
+```go
 mes, err := request.Messages.GetByIndex(0)
 ```
 
@@ -162,7 +175,7 @@ Actions is used for sending a response to Haproxy
 
 Set variable with `name` to `value` in specific `scope` (see bellow)
 
-```
+```go
 request.Actions.SetVar(action.ScopeSession, "ip_score", 10)
 ```
 
@@ -170,7 +183,7 @@ request.Actions.SetVar(action.ScopeSession, "ip_score", 10)
 
 Unset variable with `name` in specific `scope`
 
-```
+```go
 request.Actions.UnsetVar(action.ScopeSession, "ip_score")
 ```
 
@@ -189,6 +202,6 @@ Contains message key-value data sent by Haproxy
 
 Returns value by name. If key doesn't exist, last returned value will be set to False
 
-```
+```go
 ipValue, ok := message.KV.Get("ip")
 ```
