@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -57,49 +58,36 @@ func TestWorker(t *testing.T) {
 	clientConn.Close()
 }
 
-/*
- * simple test that check for race condition
- * tests need to be run with -race
- */
+// Exercise two workers concurrently under the race detector.
 func TestWorkerConcurrent(t *testing.T) {
-	clientConn, server := net.Pipe()
-	clientConn2, server2 := net.Pipe()
-	spoe := client.NewClient(clientConn)
-	spoe2 := client.NewClient(clientConn2)
-	m := MockedHandler{
-		handleFunc: func(r *request.Request) {
-
-		},
-		finishFunc: func() {
-
-		},
-	}
-
-	go func() {
-		Handle(server, m.Handle, logger.NewNop())
-	}()
-	go func() {
-		Handle(server2, m.Handle, logger.NewNop())
-	}()
-	duration := time.Second
-	loop := func(s client.Client) {
-		if s.Init() != nil {
-			t.Fatal("unexpected error on Init")
-		}
-		for {
-			select {
-			case <-time.After(duration):
-				s.Stop()
-			default:
-				s.Notify()
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		clientConn, server := net.Pipe()
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			Handle(server, func(*request.Request) {}, logger.NewNop())
+		}()
+		go func() {
+			defer wg.Done()
+			defer clientConn.Close()
+			spoe := client.NewClient(clientConn)
+			if err := spoe.Init(); err != nil {
+				t.Errorf("Init: %v", err)
+				return
 			}
-		}
+			for n := 0; n < 1000; n++ {
+				if err := spoe.Notify(); err != nil {
+					t.Errorf("Notify %d: %v", n, err)
+					return
+				}
+			}
+			if err := spoe.Stop(); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+		}()
 	}
-	go loop(spoe)
-	go loop(spoe2)
-
-	// Let's wait a bit to have everything finished
-	<-time.After(duration)
+	wg.Wait()
 }
 
 /*
